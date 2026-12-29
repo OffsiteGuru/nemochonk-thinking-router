@@ -118,12 +118,25 @@ def parse_refit_summary(output: str) -> Dict[str, Any]:
     return out
 
 
+def _discover_adapter(upstream: str, base_model: str, suffix: str, env_name: str) -> str:
+    override = os.environ.get(env_name, "").strip()
+    if override and override.lower() != "auto":
+        return override
+    cand = f"{base_model}:{suffix}"
+    try:
+        with urllib.request.urlopen(f"{upstream}/v1/models", timeout=5) as r:
+            ids = {str(m.get("id") or "") for m in (json.loads(r.read()).get("data") or []) if isinstance(m, dict)}
+        if cand in ids:
+            return cand
+    except Exception:
+        pass
+    return base_model
+
+
 def main() -> None:
     t0 = time.perf_counter()
     default_upstream = os.environ.get("ROUTER_UPSTREAM", "http://localhost:11435").rstrip("/")
     base_model = os.environ.get("ROUTER_BASE_MODEL", "Quat3rnion/nemochonk")
-    tier0_model = os.environ.get("ROUTER_TIER0_MODEL", base_model)
-    tier1_model = os.environ.get("ROUTER_TIER1_MODEL", base_model)
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--upstream", default=default_upstream)
     ap.add_argument("--log-path", type=Path, default=Path(os.environ.get("ROUTER_LOG_PATH", "/app/logs/decisions.jsonl")))
@@ -136,8 +149,14 @@ def main() -> None:
     args = ap.parse_args()
 
     upstream = args.upstream.rstrip("/")
+    tier0_model = _discover_adapter(upstream, base_model, "none", "ROUTER_TIER0_MODEL")
+    tier1_model = _discover_adapter(upstream, base_model, "minimal", "ROUTER_TIER1_MODEL")
     api = f"{upstream}/v1/chat/completions"
-    print(f"[{_ts()}] === Nightly thinking-router job start (upstream={upstream}) ===", flush=True)
+    print(
+        f"[{_ts()}] === Nightly thinking-router job start (upstream={upstream}, "
+        f"tier0={tier0_model}, tier1={tier1_model}) ===",
+        flush=True,
+    )
 
     eval_hashes = load_eval_hashes(args.data_dir)
     audit_path = args.data_dir / "audit_labels.jsonl"

@@ -12,10 +12,10 @@ services:
       ROUTER_UPSTREAM: "${ROUTER_UPSTREAM:-http://host.docker.internal:11435}"
       ROUTER_BASE_MODEL: "${ROUTER_BASE_MODEL:-Quat3rnion/nemochonk}"
       ROUTER_AUTO_MODEL: "${ROUTER_AUTO_MODEL:-Quat3rnion/nemochonk:auto}"
-      ROUTER_TIER0_MODEL: "${ROUTER_TIER0_MODEL:-Quat3rnion/nemochonk}"
-      ROUTER_TIER1_MODEL: "${ROUTER_TIER1_MODEL:-Quat3rnion/nemochonk}"
-      ROUTER_TIER2_MODEL: "${ROUTER_TIER2_MODEL:-Quat3rnion/nemochonk}"
-      ROUTER_TIER3_MODEL: "${ROUTER_TIER3_MODEL:-Quat3rnion/nemochonk}"
+      ROUTER_TIER0_MODEL: "${ROUTER_TIER0_MODEL:-auto}"
+      ROUTER_TIER1_MODEL: "${ROUTER_TIER1_MODEL:-auto}"
+      ROUTER_TIER2_MODEL: "${ROUTER_TIER2_MODEL:-auto}"
+      ROUTER_TIER3_MODEL: "${ROUTER_TIER3_MODEL:-auto}"
       ROUTER_CPU_THREADS: "${ROUTER_CPU_THREADS:-4}"
     volumes:
       - ./data:/app/data

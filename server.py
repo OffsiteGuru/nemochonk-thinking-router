@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""CPU-only Dynamic Thinking Router & Classifier for NemoChonk on Halogen.
+"""CPU-only Dynamic Thinking Router & Classifier for NemoChonk on Halogen 0.27.0+.
 
 Works in two modes (same container, zero GPU VRAM, zero NPU):
   1. **OpenAI / Halogen Proxy (`ROUTER_UPSTREAM=http://...`):**
      - Exposes `Quat3rnion/nemochonk:auto` in `/v1/models` alongside all upstream models.
-     - Non-`:auto` models and explicit `reasoning_effort` requests pass through transparently.
+     - Automatically discovers native Halogen 0.27.0 LoRA adapters (`:none`, `:minimal`) from
+       upstream `/v1/models` (falling back to base `Quat3rnion/nemochonk` when absent).
+     - Non-`:auto` models pass through transparently; direct `:none`/`:minimal` calls with omitted
+       `reasoning_effort` auto-fill `"none"`/`"minimal"` so server defaults like `HALOGEN_REASONING_EFFORT=low`
+       never force thinking onto no-think adapters.
      - Turn 1 routes freely across 4 tiers (`none`, `minimal`, `low`, `high`).
      - Turn 2+ keeps Turn 1's `[MODEL_SETTINGS]` / adapter pinned for KV prefix cache reuse,
-       modulating thinking via Halogen 0.26.0's sampler-side `max_thinking_tokens`.
+       modulating thinking via Halogen's sampler-side `max_thinking_tokens`.
      - Logs decisions + implicit retry signals to `logs/decisions.jsonl` and hot-reloads
        `router_head.json` atomically on file change with zero downtime.
   2. **Standalone Classifier API (`POST /v1/classify`, works with or without `ROUTER_UPSTREAM`):**
@@ -47,14 +51,26 @@ BASE_MODEL_ID = os.environ.get("ROUTER_BASE_MODEL", "Quat3rnion/nemochonk")
 AUTO_MODEL_ID = os.environ.get("ROUTER_AUTO_MODEL", f"{BASE_MODEL_ID}:auto")
 INTRA_THREADS = int(os.environ.get("ROUTER_CPU_THREADS", "4"))
 
-# Per-tier upstream model targets.
-# Defaults to stock `Quat3rnion/nemochonk` on all tiers (works out of the box with standard Halogen).
-# If you serve dedicated `:none` / `:minimal` LoRA adapters, set ROUTER_TIER0_MODEL / ROUTER_TIER1_MODEL.
+# Per-tier upstream model overrides.
+# When unset or "auto", tiers 0/1 auto-discover native Halogen 0.27.0 `:none` / `:minimal`
+# adapters from upstream `/v1/models`, falling back cleanly to `BASE_MODEL_ID` if not loaded.
+def _env_tier_override(name: str) -> Optional[str]:
+    v = os.environ.get(name, "").strip()
+    return None if v.lower() in ("", "auto") else v
+
+
+TIER_OVERRIDES: Dict[int, Optional[str]] = {
+    0: _env_tier_override("ROUTER_TIER0_MODEL"),
+    1: _env_tier_override("ROUTER_TIER1_MODEL"),
+    2: _env_tier_override("ROUTER_TIER2_MODEL"),
+    3: _env_tier_override("ROUTER_TIER3_MODEL"),
+}
+
 TIER_MODELS: Dict[int, str] = {
-    0: os.environ.get("ROUTER_TIER0_MODEL", BASE_MODEL_ID),
-    1: os.environ.get("ROUTER_TIER1_MODEL", BASE_MODEL_ID),
-    2: os.environ.get("ROUTER_TIER2_MODEL", BASE_MODEL_ID),
-    3: os.environ.get("ROUTER_TIER3_MODEL", BASE_MODEL_ID),
+    0: TIER_OVERRIDES[0] or BASE_MODEL_ID,
+    1: TIER_OVERRIDES[1] or BASE_MODEL_ID,
+    2: TIER_OVERRIDES[2] or BASE_MODEL_ID,
+    3: TIER_OVERRIDES[3] or BASE_MODEL_ID,
 }
 
 # Tier -> Turn-1 (upstream_model, reasoning_effort)
@@ -71,6 +87,48 @@ EFFORT_TO_MODEL: Dict[str, str] = {
     "low": TIER_MODELS[2],
     "high": TIER_MODELS[3],
 }
+
+_adapters_checked_at: float = 0.0
+_ADAPTER_REFRESH_S: float = 60.0
+
+
+def _apply_tier_models(models_map: Dict[int, str]) -> None:
+    TIER_MODELS.update(models_map)
+    TURN1_DISPATCH[0] = (TIER_MODELS[0], "none")
+    TURN1_DISPATCH[1] = (TIER_MODELS[1], "minimal")
+    TURN1_DISPATCH[2] = (TIER_MODELS[2], "low")
+    TURN1_DISPATCH[3] = (TIER_MODELS[3], "high")
+    EFFORT_TO_MODEL["none"] = TIER_MODELS[0]
+    EFFORT_TO_MODEL["minimal"] = TIER_MODELS[1]
+    EFFORT_TO_MODEL["low"] = TIER_MODELS[2]
+    EFFORT_TO_MODEL["high"] = TIER_MODELS[3]
+
+
+async def _refresh_upstream_adapters(force: bool = False) -> None:
+    """Auto-discover native Halogen 0.27.0 `:none` / `:minimal` adapters from `/v1/models`."""
+    global _adapters_checked_at
+    if client is None:
+        return
+    if not force and (time.monotonic() - _adapters_checked_at) < _ADAPTER_REFRESH_S:
+        return
+    try:
+        r = await client.get("/v1/models", timeout=3.0)
+        if r.status_code != 200:
+            return
+        ids = {str(m.get("id") or "") for m in (r.json().get("data") or []) if isinstance(m, dict)}
+        resolved = {
+            0: TIER_OVERRIDES[0] or (f"{BASE_MODEL_ID}:none" if f"{BASE_MODEL_ID}:none" in ids else BASE_MODEL_ID),
+            1: TIER_OVERRIDES[1] or (f"{BASE_MODEL_ID}:minimal" if f"{BASE_MODEL_ID}:minimal" in ids else BASE_MODEL_ID),
+            2: TIER_OVERRIDES[2] or BASE_MODEL_ID,
+            3: TIER_OVERRIDES[3] or BASE_MODEL_ID,
+        }
+        changed = resolved != TIER_MODELS
+        _apply_tier_models(resolved)
+        _adapters_checked_at = time.monotonic()
+        if changed:
+            print(f"thinking-router adapters resolved from {UPSTREAM}: {TIER_MODELS}", flush=True)
+    except Exception:
+        pass
 
 # Tier -> Turn-2+ sampler-side max_thinking_tokens when pinned on a thinking prefix (`low`/`high`)
 TURN2_THINK_BUDGET: Dict[int, Optional[int]] = {
@@ -167,6 +225,7 @@ async def _startup() -> None:
     head = RouterHead(HEAD_PATH)
     if UPSTREAM:
         client = httpx.AsyncClient(base_url=UPSTREAM, timeout=httpx.Timeout(600.0, connect=10.0))
+        await _refresh_upstream_adapters(force=True)
     embedder.embed_one("warmup")
     mode = f"proxy({UPSTREAM})" if UPSTREAM else "classifier-only"
     print(
@@ -207,6 +266,8 @@ async def health() -> Dict[str, Any]:
     try:
         r = await client.get("/health", timeout=3.0)
         up_ok = r.status_code == 200
+        if up_ok:
+            await _refresh_upstream_adapters(force=False)
     except Exception:
         up_ok = False
     return {
@@ -215,6 +276,7 @@ async def health() -> Dict[str, Any]:
         "upstream": UPSTREAM,
         "upstream_ok": up_ok,
         "auto_model": AUTO_MODEL_ID,
+        "tier_models": {TIER_NAMES[i]: TIER_MODELS[i] for i in range(4)},
         "head_version": head.version,
         "classify_total": classify_total,
         "routed_total": sum(tier_counts.values()),
@@ -250,6 +312,7 @@ async def classify(request: Request) -> JSONResponse:
         messages = [{"role": "user", "content": text}]
     tools = body.get("tools")
 
+    await _refresh_upstream_adapters(force=False)
     dec = route_prompt(messages, tools, embedder, head, need_embedding=False)
     rec_model, rec_effort = TURN1_DISPATCH[dec.tier]
     classify_total += 1
@@ -312,9 +375,22 @@ async def chat_completions(request: Request) -> Response:
     req_effort = body.get("reasoning_effort")
     wants_auto = (req_model == AUTO_MODEL_ID) or (str(req_effort or "").lower() == "auto")
 
-    # Transparent zero-overhead pass-through for non-auto requests
+    # Transparent pass-through for non-auto requests.
+    # For direct `:none` / `:minimal` adapter calls on Halogen 0.27.0+, if the client omitted
+    # reasoning controls, supply the matching `reasoning_effort` so a server-wide default
+    # (e.g. `HALOGEN_REASONING_EFFORT=low`) doesn't force thinking onto no-think adapters.
     if not wants_auto:
+        has_explicit_think = any(k in body for k in ("reasoning_effort", "reasoning", "enable_thinking", "thinking"))
+        if not has_explicit_think:
+            if req_model == f"{BASE_MODEL_ID}:none":
+                body["reasoning_effort"] = "none"
+                raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            elif req_model == f"{BASE_MODEL_ID}:minimal":
+                body["reasoning_effort"] = "minimal"
+                raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
         return await _proxy_passthrough(request, raw, body)
+
+    await _refresh_upstream_adapters(force=False)
 
     # If client explicitly sent a concrete reasoning_effort alongside :auto, honor it directly
     if req_effort is not None and str(req_effort).lower() != "auto":

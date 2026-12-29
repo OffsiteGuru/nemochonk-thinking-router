@@ -10,8 +10,9 @@ It predicts how much reasoning effort each prompt actually needs (`none`, `minim
 
 1. **Drop-in OpenAI / Halogen Proxy (`ROUTER_UPSTREAM=http://...`):**
    - Exposes `Quat3rnion/nemochonk:auto` in `/v1/models` alongside all upstream Halogen models.
+   - **Native Halogen `0.27.0+` LoRA adapter auto-discovery:** Automatically detects `:none` and `:minimal` adapters from upstream `/v1/models` (falling back to stock `Quat3rnion/nemochonk` when absent), and defaults omitted `reasoning_effort` on direct `:none`/`:minimal` pass-through calls so server-wide `HALOGEN_REASONING_EFFORT=low` never forces thinking onto no-think adapters.
    - Non-`:auto` models and requests with an explicit `reasoning_effort` pass through with zero overhead.
-   - **KV-cache-preserving multi-turn routing:** Turn 1 routes freely across all 4 tiers and pins the prefix; Turn 2+ keeps Turn 1's `[MODEL_SETTINGS]` / adapter pinned and modulates thinking via Halogen `0.26.0`'s sampler-side `max_thinking_tokens` (`1` / `192` / `1024` / unthrottled) so prompt cache stays warm.
+   - **KV-cache-preserving multi-turn routing:** Turn 1 routes freely across all 4 tiers and pins the prefix (paired with Halogen `0.27.0`'s native per-adapter prefix caches in memory and on disk); Turn 2+ keeps Turn 1's `[MODEL_SETTINGS]` / adapter pinned and modulates thinking via Halogen's sampler-side `max_thinking_tokens` (`1` / `192` / `1024` / unthrottled) so prompt cache stays warm.
    - **Live Regenerate escalation:** Re-sending the exact same prompt within 60 seconds automatically bumps +1 tier (`retry=1`).
    - Adds an `X-Thinking-Route` response header (`tier=...;target=...;source=...;ms=...;cache=...;retry=...;p=[...]`).
 
@@ -106,10 +107,10 @@ Evaluated on the 100-prompt strictly disjoint held-out suite (`data/labeled_eval
 | `ROUTER_UPSTREAM` | *(empty = classifier-only)* | Upstream Halogen base URL (e.g. `http://host.docker.internal:11435`) |
 | `ROUTER_BASE_MODEL` | `Quat3rnion/nemochonk` | Base model ID exposed by Halogen |
 | `ROUTER_AUTO_MODEL` | `${ROUTER_BASE_MODEL}:auto` | Virtual auto-routed model ID added to `/v1/models` |
-| `ROUTER_TIER0_MODEL` | `${ROUTER_BASE_MODEL}` | Upstream model for Tier 0 (`none`) — set `Quat3rnion/nemochonk:none` if using a `:none` LoRA |
-| `ROUTER_TIER1_MODEL` | `${ROUTER_BASE_MODEL}` | Upstream model for Tier 1 (`minimal`) — set `Quat3rnion/nemochonk:minimal` if using a `:minimal` LoRA |
-| `ROUTER_TIER2_MODEL` | `${ROUTER_BASE_MODEL}` | Upstream model for Tier 2 (`low`) |
-| `ROUTER_TIER3_MODEL` | `${ROUTER_BASE_MODEL}` | Upstream model for Tier 3 (`high`) |
+| `ROUTER_TIER0_MODEL` | `auto` | Tier 0 (`none`) model — auto-detects `${ROUTER_BASE_MODEL}:none` on Halogen `0.27.0+`, else base |
+| `ROUTER_TIER1_MODEL` | `auto` | Tier 1 (`minimal`) model — auto-detects `${ROUTER_BASE_MODEL}:minimal` on Halogen `0.27.0+`, else base |
+| `ROUTER_TIER2_MODEL` | `auto` | Tier 2 (`low`) model (defaults to `${ROUTER_BASE_MODEL}`) |
+| `ROUTER_TIER3_MODEL` | `auto` | Tier 3 (`high`) model (defaults to `${ROUTER_BASE_MODEL}`) |
 | `ROUTER_CPU_THREADS` | `4` | ONNX Runtime `intra_op_num_threads` |
 | `ROUTER_HEAD_PATH` | `/app/data/router_head.json` | Path to hot-reloadable router head weights |
 | `ROUTER_LOG_PATH` | `/app/logs/decisions.jsonl` | Structured routing telemetry log |
