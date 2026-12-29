@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+"""CPU-only Dynamic Thinking Router & Classifier for NemoChonk on Halogen.
+
+Works in two modes (same container, zero GPU VRAM, zero NPU):
+  1. **OpenAI / Halogen Proxy (`ROUTER_UPSTREAM=http://...`):**
+     - Exposes `Quat3rnion/nemochonk:auto` in `/v1/models` alongside all upstream models.
+     - Non-`:auto` models and explicit `reasoning_effort` requests pass through transparently.
+     - Turn 1 routes freely across 4 tiers (`none`, `minimal`, `low`, `high`).
+     - Turn 2+ keeps Turn 1's `[MODEL_SETTINGS]` / adapter pinned for KV prefix cache reuse,
+       modulating thinking via Halogen 0.26.0's sampler-side `max_thinking_tokens`.
+     - Logs decisions + implicit retry signals to `logs/decisions.jsonl` and hot-reloads
+       `router_head.json` atomically on file change with zero downtime.
+  2. **Standalone Classifier API (`POST /v1/classify`, works with or without `ROUTER_UPSTREAM`):**
+     - Accepts `{"messages": [...], "tools": [...]}` or `{"text": "..."}` and returns the
+       predicted tier, probabilities, recommended model/effort, and latency (~2–3 ms on CPU).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import time
+from collections import Counter, OrderedDict, deque
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from features import (
+    TIER_NAMES,
+    OnnxEmbedder,
+    RouterHead,
+    get_latest_user_text,
+    route_prompt,
+)
+
+_raw_upstream = os.environ.get("ROUTER_UPSTREAM", "").strip()
+UPSTREAM = "" if _raw_upstream.lower() in ("", "none", "disabled") else _raw_upstream.rstrip("/")
+MODEL_DIR = Path(os.environ.get("ROUTER_MODEL_DIR", "/app/model"))
+SEED_DATA_DIR = Path(os.environ.get("ROUTER_SEED_DATA_DIR", "/app/seed_data"))
+HEAD_PATH = Path(os.environ.get("ROUTER_HEAD_PATH", "/app/data/router_head.json"))
+LOG_PATH = Path(os.environ.get("ROUTER_LOG_PATH", "/app/logs/decisions.jsonl"))
+BASE_MODEL_ID = os.environ.get("ROUTER_BASE_MODEL", "Quat3rnion/nemochonk")
+AUTO_MODEL_ID = os.environ.get("ROUTER_AUTO_MODEL", f"{BASE_MODEL_ID}:auto")
+INTRA_THREADS = int(os.environ.get("ROUTER_CPU_THREADS", "4"))
+
+# Per-tier upstream model targets.
+# Defaults to stock `Quat3rnion/nemochonk` on all tiers (works out of the box with standard Halogen).
+# If you serve dedicated `:none` / `:minimal` LoRA adapters, set ROUTER_TIER0_MODEL / ROUTER_TIER1_MODEL.
+TIER_MODELS: Dict[int, str] = {
+    0: os.environ.get("ROUTER_TIER0_MODEL", BASE_MODEL_ID),
+    1: os.environ.get("ROUTER_TIER1_MODEL", BASE_MODEL_ID),
+    2: os.environ.get("ROUTER_TIER2_MODEL", BASE_MODEL_ID),
+    3: os.environ.get("ROUTER_TIER3_MODEL", BASE_MODEL_ID),
+}
+
+# Tier -> Turn-1 (upstream_model, reasoning_effort)
+TURN1_DISPATCH: Dict[int, Tuple[str, str]] = {
+    0: (TIER_MODELS[0], "none"),
+    1: (TIER_MODELS[1], "minimal"),
+    2: (TIER_MODELS[2], "low"),
+    3: (TIER_MODELS[3], "high"),
+}
+
+EFFORT_TO_MODEL: Dict[str, str] = {
+    "none": TIER_MODELS[0],
+    "minimal": TIER_MODELS[1],
+    "low": TIER_MODELS[2],
+    "high": TIER_MODELS[3],
+}
+
+# Tier -> Turn-2+ sampler-side max_thinking_tokens when pinned on a thinking prefix (`low`/`high`)
+TURN2_THINK_BUDGET: Dict[int, Optional[int]] = {
+    0: 1,     # immediately closes [THINK] with 0 prompt token change -> KV cache hit
+    1: 192,   # concise scratchpad cap
+    2: 1024,  # standard reasoning cap
+    3: None,  # unthrottled deep thinking
+}
+
+app = FastAPI(title="NemoChonk Dynamic Thinking Router")
+
+embedder: Optional[OnnxEmbedder] = None
+head: Optional[RouterHead] = None
+client: Optional[httpx.AsyncClient] = None
+
+# Conversation prefix -> pinned (model, effort) LRU for KV cache preservation
+conv_pins: "OrderedDict[str, Tuple[str, str]]" = OrderedDict()
+# Recent prompt hash -> timestamp (detects client regenerate / retry within 60s)
+recent_prompts: "OrderedDict[str, float]" = OrderedDict()
+# Telemetry counters
+tier_counts: Counter = Counter()
+classify_total: int = 0
+latencies_ms: deque = deque(maxlen=500)
+
+
+def _bootstrap_seed_data() -> None:
+    """Populate persistent /app/data from baked-in /app/seed_data on first boot."""
+    if not SEED_DATA_DIR.is_dir():
+        return
+    HEAD_PATH.parent.mkdir(parents=True, exist_ok=True)
+    for src in SEED_DATA_DIR.iterdir():
+        if src.is_file():
+            dst = HEAD_PATH.parent / src.name
+            if not dst.exists():
+                shutil.copy2(src, dst)
+
+
+def _conv_fingerprint(messages: List[Dict[str, Any]]) -> str:
+    """Stable hash of the conversation prefix (system + first user turn) to identify multi-turn sessions."""
+    parts = []
+    for m in messages:
+        role = m.get("role", "")
+        if role in ("system", "user"):
+            parts.append(f"{role}:{str(m.get('content', ''))[:400]}")
+            if role == "user":
+                break
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def _remember_pin(conv_id: str, target: Tuple[str, str]) -> None:
+    conv_pins[conv_id] = target
+    conv_pins.move_to_end(conv_id)
+    while len(conv_pins) > 2048:
+        conv_pins.popitem(last=False)
+
+
+def _check_and_mark_retry(conv_id: str, user_text: str) -> bool:
+    now = time.time()
+    key = hashlib.sha256(f"{conv_id}|{user_text}".encode("utf-8")).hexdigest()[:16]
+    prev = recent_prompts.get(key)
+    recent_prompts[key] = now
+    recent_prompts.move_to_end(key)
+    while len(recent_prompts) > 2048:
+        recent_prompts.popitem(last=False)
+    return prev is not None and (now - prev) <= 60.0
+
+
+def _append_log(entry: Dict[str, Any]) -> None:
+    try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _no_upstream_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": {
+                "message": "ROUTER_UPSTREAM is not configured (running in classifier-only mode). Use POST /v1/classify or set ROUTER_UPSTREAM.",
+                "type": "service_unavailable",
+            }
+        },
+    )
+
+
+@app.on_event("startup")
+async def _startup() -> None:
+    global embedder, head, client
+    _bootstrap_seed_data()
+    embedder = OnnxEmbedder(MODEL_DIR, intra_threads=INTRA_THREADS)
+    head = RouterHead(HEAD_PATH)
+    if UPSTREAM:
+        client = httpx.AsyncClient(base_url=UPSTREAM, timeout=httpx.Timeout(600.0, connect=10.0))
+    embedder.embed_one("warmup")
+    mode = f"proxy({UPSTREAM})" if UPSTREAM else "classifier-only"
+    print(
+        f"thinking-router UP: mode={mode}, model={AUTO_MODEL_ID}, head={head.version}, "
+        f"tiers={TIER_MODELS}, threads={INTRA_THREADS}",
+        flush=True,
+    )
+
+
+@app.on_event("shutdown")
+async def _shutdown() -> None:
+    if client:
+        await client.aclose()
+
+
+@app.get("/health")
+async def health() -> Dict[str, Any]:
+    assert head is not None
+    head.reload(force=False)
+    lats = sorted(latencies_ms)
+    p50 = lats[len(lats) // 2] if lats else 0.0
+    p95 = lats[int(len(lats) * 0.95)] if lats else 0.0
+    if not UPSTREAM:
+        return {
+            "status": "ok",
+            "mode": "classifier-only",
+            "upstream": None,
+            "upstream_ok": None,
+            "auto_model": AUTO_MODEL_ID,
+            "head_version": head.version,
+            "classify_total": classify_total,
+            "routed_total": sum(tier_counts.values()),
+            "tier_counts": dict(tier_counts),
+            "router_latency_ms": {"p50": round(p50, 2), "p95": round(p95, 2)},
+        }
+    assert client is not None
+    up_ok = False
+    try:
+        r = await client.get("/health", timeout=3.0)
+        up_ok = r.status_code == 200
+    except Exception:
+        up_ok = False
+    return {
+        "status": "ok" if up_ok else "degraded",
+        "mode": "proxy+classifier",
+        "upstream": UPSTREAM,
+        "upstream_ok": up_ok,
+        "auto_model": AUTO_MODEL_ID,
+        "head_version": head.version,
+        "classify_total": classify_total,
+        "routed_total": sum(tier_counts.values()),
+        "tier_counts": dict(tier_counts),
+        "router_latency_ms": {"p50": round(p50, 2), "p95": round(p95, 2)},
+    }
+
+
+@app.post("/v1/classify")
+@app.post("/classify")
+async def classify(request: Request) -> JSONResponse:
+    """Standalone prompt difficulty classifier endpoint (zero GPU/NPU, ~2-3 ms on CPU).
+
+    Accepts either:
+      - `{"messages": [{"role": "user", "content": "..."}], "tools": [...]}`
+      - `{"text": "...", "tools": [...]}`
+    """
+    global classify_total
+    assert embedder is not None and head is not None
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"error": "Invalid JSON body"})
+
+    messages = body.get("messages")
+    if messages is None:
+        text = body.get("text") or body.get("prompt")
+        if not isinstance(text, str) or not text.strip():
+            return JSONResponse(
+                status_code=400,
+                content={"error": "Provide either `messages` (OpenAI chat array) or non-empty `text`."},
+            )
+        messages = [{"role": "user", "content": text}]
+    tools = body.get("tools")
+
+    dec = route_prompt(messages, tools, embedder, head, need_embedding=False)
+    rec_model, rec_effort = TURN1_DISPATCH[dec.tier]
+    classify_total += 1
+    latencies_ms.append(dec.latency_ms)
+
+    return JSONResponse({
+        "tier": dec.tier,
+        "tier_name": dec.tier_name,
+        "recommended_model": rec_model,
+        "recommended_effort": rec_effort,
+        "max_thinking_tokens_turn2": TURN2_THINK_BUDGET[dec.tier],
+        "probs": {TIER_NAMES[i]: dec.probs[i] for i in range(len(TIER_NAMES))},
+        "source": dec.source,
+        "reason": dec.reason,
+        "router_ms": dec.latency_ms,
+        "head_version": head.version,
+    })
+
+
+@app.get("/v1/models")
+async def list_models() -> Response:
+    if client is None:
+        return _no_upstream_response()
+    r = await client.get("/v1/models")
+    if r.status_code != 200:
+        return Response(content=r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))
+    data = r.json()
+    items = data.get("data")
+    if isinstance(items, list) and not any(m.get("id") == AUTO_MODEL_ID for m in items):
+        base = next((m for m in items if m.get("id") == BASE_MODEL_ID), None)
+        entry = dict(base) if isinstance(base, dict) else {"object": "model"}
+        entry.update({
+            "id": AUTO_MODEL_ID,
+            "display_name": AUTO_MODEL_ID,
+            "created": int(time.time()),
+            "owned_by": "thinking-router",
+            "default_reasoning_level": "auto",
+        })
+        items.append(entry)
+    return JSONResponse(data)
+
+
+def _rewrite_model_in_sse(chunk: bytes, target_model: str, echo_model: str) -> bytes:
+    if target_model == echo_model:
+        return chunk
+    return chunk.replace(f'"model":"{target_model}"'.encode(), f'"model":"{echo_model}"'.encode()).replace(
+        f'"model": "{target_model}"'.encode(), f'"model": "{echo_model}"'.encode()
+    )
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(request: Request) -> Response:
+    if client is None:
+        return _no_upstream_response()
+    assert embedder is not None and head is not None
+    raw = await request.body()
+    body = json.loads(raw)
+
+    req_model = str(body.get("model") or "")
+    req_effort = body.get("reasoning_effort")
+    wants_auto = (req_model == AUTO_MODEL_ID) or (str(req_effort or "").lower() == "auto")
+
+    # Transparent zero-overhead pass-through for non-auto requests
+    if not wants_auto:
+        return await _proxy_passthrough(request, raw, body)
+
+    # If client explicitly sent a concrete reasoning_effort alongside :auto, honor it directly
+    if req_effort is not None and str(req_effort).lower() != "auto":
+        eff = str(req_effort).lower()
+        body["model"] = EFFORT_TO_MODEL.get(eff, BASE_MODEL_ID)
+        return await _proxy_routed(request, body, echo_model=req_model, route_hdr=f"tier={eff};source=explicit;ms=0.0", log_meta=None)
+
+    messages = body.get("messages") or []
+    tools = body.get("tools")
+    user_text = get_latest_user_text(messages)
+    conv_id = _conv_fingerprint(messages)
+    is_retry = _check_and_mark_retry(conv_id, user_text)
+
+    dec = route_prompt(messages, tools, embedder, head, need_embedding=False)
+    tier = dec.tier
+    # Live retry escalation: if user just hit Regenerate on the exact same prompt, bump +1 tier
+    if is_retry and tier < 3:
+        tier += 1
+
+    has_prior_asst = any(m.get("role") == "assistant" for m in messages)
+    cache_preserved = False
+
+    if not has_prior_asst:
+        # Turn 1 (fresh prompt): route freely to optimal tier & pin conversation prefix
+        up_model, up_effort = TURN1_DISPATCH[tier]
+        _remember_pin(conv_id, (up_model, up_effort))
+        body["model"] = up_model
+        body["reasoning_effort"] = up_effort
+    else:
+        # Turn 2+: preserve Turn-1 KV prefix cache
+        pinned = conv_pins.get(conv_id)
+        if pinned is None:
+            pinned = (BASE_MODEL_ID, "low")
+            _remember_pin(conv_id, pinned)
+        p_model, p_effort = pinned
+        if p_effort == "none" and tier >= 2:
+            # Hard `none` cannot think; escalate prefix on genuinely hard follow-up
+            up_model, up_effort = TURN1_DISPATCH[tier]
+            _remember_pin(conv_id, (up_model, up_effort))
+            body["model"] = up_model
+            body["reasoning_effort"] = up_effort
+            cache_preserved = False
+        elif p_effort in ("low", "high"):
+            # Keep prefix identical; modulate thinking purely via Halogen 0.26.0 max_thinking_tokens
+            up_model, up_effort = p_model, p_effort
+            body["model"] = up_model
+            body["reasoning_effort"] = up_effort
+            budget = TURN2_THINK_BUDGET[tier]
+            if budget is not None and "max_thinking_tokens" not in body:
+                body["max_thinking_tokens"] = budget
+            cache_preserved = True
+        else:
+            up_model, up_effort = p_model, p_effort
+            body["model"] = up_model
+            body["reasoning_effort"] = up_effort
+            cache_preserved = True
+
+    tier_counts[TIER_NAMES[tier]] += 1
+    latencies_ms.append(dec.latency_ms)
+
+    route_hdr = (
+        f"tier={TIER_NAMES[tier]};target={up_model}/{up_effort};source={dec.source};"
+        f"ms={dec.latency_ms};cache={'hit' if cache_preserved else 'new'};"
+        f"retry={int(is_retry)};p={dec.probs}"
+    )
+    log_meta = {
+        "ts": round(time.time(), 2),
+        "conv_id": conv_id,
+        "turn": sum(1 for m in messages if m.get("role") == "user"),
+        "user_text": user_text[:1500],
+        "n_tools": len(tools) if tools else 0,
+        "tier": tier,
+        "tier_name": TIER_NAMES[tier],
+        "target_model": up_model,
+        "target_effort": up_effort,
+        "source": dec.source,
+        "reason": dec.reason,
+        "probs": dec.probs,
+        "router_ms": dec.latency_ms,
+        "cache_preserved": cache_preserved,
+        "is_retry": is_retry,
+    }
+    return await _proxy_routed(request, body, echo_model=req_model, route_hdr=route_hdr, log_meta=log_meta)
+
+
+async def _proxy_passthrough(request: Request, raw: bytes, body: dict) -> Response:
+    assert client is not None
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length")}
+    if body.get("stream"):
+        req = client.build_request("POST", "/v1/chat/completions", content=raw, headers=headers)
+        r = await client.send(req, stream=True)
+        async def gen():
+            try:
+                async for chunk in r.aiter_raw():
+                    yield chunk
+            finally:
+                await r.aclose()
+        return StreamingResponse(gen(), status_code=r.status_code, media_type=r.headers.get("content-type", "text/event-stream"))
+    r = await client.post("/v1/chat/completions", content=raw, headers=headers)
+    return Response(content=r.content, status_code=r.status_code, media_type=r.headers.get("content-type", "application/json"))
+
+
+async def _proxy_routed(
+    request: Request,
+    body: dict,
+    echo_model: str,
+    route_hdr: str,
+    log_meta: Optional[Dict[str, Any]],
+) -> Response:
+    assert client is not None
+    up_model = str(body.get("model") or "")
+    payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length")}
+    headers["content-type"] = "application/json"
+
+    if body.get("stream"):
+        req = client.build_request("POST", "/v1/chat/completions", content=payload, headers=headers)
+        r = await client.send(req, stream=True)
+        out_headers = {"X-Thinking-Route": route_hdr, "Cache-Control": "no-store"}
+        async def gen():
+            think_chars = 0
+            comp_toks = 0
+            finish = None
+            try:
+                async for chunk in r.aiter_raw():
+                    if log_meta is not None:
+                        for ln in chunk.splitlines():
+                            if ln.startswith(b"data: ") and ln != b"data: [DONE]":
+                                try:
+                                    ev = json.loads(ln[6:])
+                                    ch = (ev.get("choices") or [{}])[0]
+                                    rc = (ch.get("delta") or {}).get("reasoning_content")
+                                    if rc:
+                                        think_chars += len(rc)
+                                    if ch.get("finish_reason"):
+                                        finish = ch["finish_reason"]
+                                    if ev.get("usage"):
+                                        comp_toks = int(ev["usage"].get("completion_tokens") or comp_toks)
+                                except Exception:
+                                    pass
+                    yield _rewrite_model_in_sse(chunk, up_model, echo_model)
+            finally:
+                await r.aclose()
+                if log_meta is not None:
+                    log_meta["think_chars"] = think_chars
+                    log_meta["comp_toks"] = comp_toks
+                    log_meta["finish_reason"] = finish
+                    _append_log(log_meta)
+        return StreamingResponse(gen(), status_code=r.status_code, headers=out_headers, media_type=r.headers.get("content-type", "text/event-stream"))
+
+    r = await client.post("/v1/chat/completions", content=payload, headers=headers)
+    out_headers = {"X-Thinking-Route": route_hdr}
+    content = r.content
+    if r.status_code == 200:
+        try:
+            d = r.json()
+            if echo_model:
+                d["model"] = echo_model
+            if log_meta is not None:
+                ch = (d.get("choices") or [{}])[0]
+                msg = ch.get("message") or {}
+                log_meta["think_chars"] = len(msg.get("reasoning_content") or "")
+                log_meta["comp_toks"] = int((d.get("usage") or {}).get("completion_tokens") or 0)
+                log_meta["finish_reason"] = ch.get("finish_reason")
+                _append_log(log_meta)
+            content = json.dumps(d, ensure_ascii=False).encode("utf-8")
+        except Exception:
+            pass
+    return Response(content=content, status_code=r.status_code, headers=out_headers, media_type="application/json")
+
+
+@app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
+async def catch_all(path: str, request: Request) -> Response:
+    """Transparently proxy any other Halogen endpoint (/v1/completions, /v1/responses, /metrics, /slots, ...)."""
+    if client is None:
+        return _no_upstream_response()
+    raw = await request.body()
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length")}
+    r = await client.request(request.method, f"/{path}", params=request.query_params, content=raw, headers=headers)
+    return Response(content=r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))

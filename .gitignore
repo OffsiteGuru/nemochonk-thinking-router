@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.env
+logs/
+model/
+data/embed_cache.npz
+data/audit_labels.jsonl
+data/overrides.jsonl
+data/eval_*.json
+data/*.tmp.json
