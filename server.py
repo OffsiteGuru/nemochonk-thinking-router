@@ -645,6 +645,8 @@ async def _proxy_routed(
         out_headers = {"X-Thinking-Route": route_hdr, "Cache-Control": "no-store"}
         async def gen():
             think_chars = 0
+            content_chars = 0
+            tool_calls_seen = False
             comp_toks = 0
             finish = None
             try:
@@ -655,9 +657,15 @@ async def _proxy_routed(
                                 try:
                                     ev = json.loads(ln[6:])
                                     ch = (ev.get("choices") or [{}])[0]
-                                    rc = (ch.get("delta") or {}).get("reasoning_content")
+                                    delta = ch.get("delta") or {}
+                                    rc = delta.get("reasoning_content")
                                     if rc:
                                         think_chars += len(rc)
+                                    ct = delta.get("content")
+                                    if ct:
+                                        content_chars += len(ct)
+                                    if delta.get("tool_calls"):
+                                        tool_calls_seen = True
                                     if ch.get("finish_reason"):
                                         finish = ch["finish_reason"]
                                     if ev.get("usage"):
@@ -669,6 +677,8 @@ async def _proxy_routed(
                 await r.aclose()
                 if log_meta is not None:
                     log_meta["think_chars"] = think_chars
+                    log_meta["content_chars"] = content_chars
+                    log_meta["tool_calls_seen"] = tool_calls_seen
                     log_meta["comp_toks"] = comp_toks
                     log_meta["finish_reason"] = finish
                     _append_log(log_meta)
@@ -686,6 +696,8 @@ async def _proxy_routed(
                 ch = (d.get("choices") or [{}])[0]
                 msg = ch.get("message") or {}
                 log_meta["think_chars"] = len(msg.get("reasoning_content") or "")
+                log_meta["content_chars"] = len(msg.get("content") or "")
+                log_meta["tool_calls_seen"] = bool(msg.get("tool_calls"))
                 log_meta["comp_toks"] = int((d.get("usage") or {}).get("completion_tokens") or 0)
                 log_meta["finish_reason"] = ch.get("finish_reason")
                 _append_log(log_meta)

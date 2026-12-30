@@ -98,8 +98,11 @@ def extract_live_feedback(log_path: Path, exclude_hashes: set[str] | None = None
             new_tier = min(3, tier + 1)
             weight = 1.5
             why = "live_retry"
-        # Signal 2: Truncated inside thinking or error finish
-        elif r.get("finish_reason") == "length" and int(r.get("think_chars") or 0) > 200:
+        # Signal 2: Truncated inside thinking or empty length-exhausted response
+        elif r.get("finish_reason") == "length" and (
+            int(r.get("think_chars") or 0) > 200
+            or (int(r.get("content_chars") or 0) == 0 and not r.get("tool_calls_seen"))
+        ):
             new_tier = min(3, tier + 1)
             weight = 1.2
             why = "live_think_trunc"
@@ -110,8 +113,15 @@ def extract_live_feedback(log_path: Path, exclude_hashes: set[str] | None = None
                 new_tier = min(3, tier + 1)
                 weight = 1.5
                 why = "live_correction"
-        # Signal 4: Over-thinking waste (low/high used tiny thinking)
-        elif tier >= 2 and int(r.get("think_chars") or 0) < 120 and int(r.get("comp_toks") or 0) < 80:
+        # Signal 4: Over-thinking waste (low/high used tiny thinking & short actual output)
+        elif (
+            tier >= 2
+            and int(r.get("think_chars") or 0) < 120
+            and (
+                (0 < int(r.get("comp_toks") or 0) < 80)
+                or (0 < int(r.get("content_chars") or 0) < 280 and not r.get("tool_calls_seen"))
+            )
+        ):
             new_tier = max(0, tier - 1)
             weight = 0.8
             why = "live_overthink"
@@ -279,7 +289,7 @@ def main() -> None:
 
     feat_mean = tr_str.mean(axis=0)
     feat_std = np.maximum(tr_str.std(axis=0), 1e-4)
-    X_tr = np.concatenate([tr_emb, (tr_str - feat_mean) / feat_std], axis=1)
+    X_tr = np.concatenate([tr_emb, np.clip((tr_str - feat_mean) / feat_std, -4.0, 4.0)], axis=1)
 
     W, b = fit_multinomial_logistic(X_tr, tr_y, fit_w, num_classes=4, l2=args.l2, steps=500, lr=0.08)
 

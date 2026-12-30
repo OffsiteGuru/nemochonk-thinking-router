@@ -93,14 +93,22 @@ def stage0_fastpath(messages: List[Dict[str, Any]], tools: Optional[List[Any]] =
     if not messages:
         return 0, 0, "empty"
 
+    n_tools = len(tools) if tools else 0
+    total_chars = sum(len(_content_text(m.get("content"))) for m in messages)
+    has_prior_asst = any(m.get("role") == "assistant" for m in messages)
+    # Large agentic catalogs / long system prompts (e.g. 10+ MCP tools or >=12K chars)
+    # must stay on base `low`/`high` on Turn 1 (short-prompt `:none`/`:minimal` LoRAs can
+    # degrade or loop on huge tool schemas, and pinning base `low` keeps Turn 2+ KV cache warm).
+    large_agentic = (n_tools >= 10) or (total_chars >= 12000)
+
     last_role = messages[-1].get("role", "")
     if last_role == "tool":
         tool_txt = _content_text(messages[-1].get("content"))
         if _TOOL_ERR_RE.search(tool_txt) or len(tool_txt) > 2000:
             return None, 2, "tool_error_or_large"
         if len(tool_txt) < 450:
-            return 0, 0, "tool_short_clean"
-        return None, 0, "tool_medium"
+            return 1, 1, "tool_short_clean"
+        return None, 1, "tool_medium"
 
     text = get_latest_user_text(messages)
     words = text.split()
@@ -108,15 +116,22 @@ def stage0_fastpath(messages: List[Dict[str, Any]], tools: Optional[List[Any]] =
 
     # 1. Pure social / acknowledgment turn
     if n_words <= 6 and "?" not in text and not any(c.isdigit() for c in text) and _SOCIAL_ACK_RE.match(text):
+        if large_agentic and not has_prior_asst:
+            return 2, 2, "agentic_turn1_greeting"
         return 0, 0, "social_ack"
+
+    base_floor = 0
+    if large_agentic:
+        base_floor = 1 if has_prior_asst else 2
 
     # 2. Explicit deep-reasoning user cues -> floor at Tier 2/3 (let ONNX pick 2 vs 3)
     if _FORCE_DEEP_RE.search(text):
-        return None, 2, "explicit_deep_cue"
+        return None, max(2, base_floor), "explicit_deep_cue"
 
     # 3. Very short non-math, non-code, non-logic lookup/rewrite with quick cue
     if (
-        len(text) <= 150
+        not large_agentic
+        and len(text) <= 150
         and _QUICK_HINT_RE.search(text)
         and not _MATH_EXPR_RE.search(text)
         and not _CODE_HINT_RE.search(text)
@@ -126,7 +141,7 @@ def stage0_fastpath(messages: List[Dict[str, Any]], tools: Optional[List[Any]] =
     ):
         return 0, 0, "quick_lookup_cue"
 
-    return None, 0, "stage1_needed"
+    return None, base_floor, ("agentic_floor" if base_floor > 0 else "stage1_needed")
 
 
 STRUCTURAL_DIM = 16
@@ -139,6 +154,10 @@ def extract_structural(messages: List[Dict[str, Any]], tools: Optional[List[Any]
     n_chars = len(text)
     n_words = len(words)
     n_tools = len(tools) if tools else 0
+    # Always-attached MCP tool catalogs (10+ tools) are harness background, not simple
+    # single-tool lookup cues; ignore them here so the classifier scores the prompt's true
+    # difficulty (allowing deep prompts in agent harnesses to escalate cleanly to `high`).
+    small_tool_count = n_tools if n_tools < 10 else 0
     n_digits = sum(c.isdigit() for c in text)
     n_sents = max(1, len(re.findall(r"[.!?\n]+", text)))
     turn_idx = sum(1 for m in messages if m.get("role") == "user")
@@ -148,8 +167,8 @@ def extract_structural(messages: List[Dict[str, Any]], tools: Optional[List[Any]
     feats = np.array([
         math.log1p(n_chars),
         math.log1p(n_words),
-        1.0 if n_tools > 0 else 0.0,
-        math.log1p(n_tools),
+        1.0 if small_tool_count > 0 else 0.0,
+        math.log1p(small_tool_count),
         1.0 if _CODE_HINT_RE.search(text) else 0.0,
         1.0 if _MATH_EXPR_RE.search(text) else 0.0,
         float(n_digits) / max(1.0, float(n_chars)),
@@ -261,7 +280,8 @@ class RouterHead:
 
     def predict_probs(self, emb: np.ndarray, struct: np.ndarray) -> np.ndarray:
         self.reload(force=False)
-        s_norm = (struct - self.feat_mean) / np.maximum(self.feat_std, 1e-6)
+        # Clamp z-scores to [-4, 4] so OOD structural counts (e.g. 50+ MCP tools) never saturate softmax.
+        s_norm = np.clip((struct - self.feat_mean) / np.maximum(self.feat_std, 1e-6), -4.0, 4.0)
         x = np.concatenate([emb, s_norm], axis=0)  # [400]
         logits = self.W @ x + self.b
         logits = logits - float(np.max(logits))
