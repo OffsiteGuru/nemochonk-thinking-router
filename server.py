@@ -534,7 +534,8 @@ async def chat_completions(request: Request) -> Response:
     tools = body.get("tools")
     user_text = get_latest_user_text(messages)
     conv_id = _conv_fingerprint(messages)
-    is_retry = _check_and_mark_retry(conv_id, user_text)
+    last_is_tool = bool(messages and messages[-1].get("role") == "tool")
+    is_retry = False if last_is_tool else _check_and_mark_retry(conv_id, user_text)
 
     dec = route_prompt(messages, tools, embedder, head, need_embedding=False)
     tier = dec.tier
