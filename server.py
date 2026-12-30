@@ -49,6 +49,7 @@ MODEL_DIR = Path(os.environ.get("ROUTER_MODEL_DIR", "/app/model"))
 SEED_DATA_DIR = Path(os.environ.get("ROUTER_SEED_DATA_DIR", "/app/seed_data"))
 HEAD_PATH = Path(os.environ.get("ROUTER_HEAD_PATH", "/app/data/router_head.json"))
 KEYS_PATH = Path(os.environ.get("ROUTER_KEYS_PATH", "/app/data/keys.json"))
+FEEDBACK_PATH = Path(os.environ.get("ROUTER_FEEDBACK_PATH", "/app/data/feedback.jsonl"))
 LOG_PATH = Path(os.environ.get("ROUTER_LOG_PATH", "/app/logs/decisions.jsonl"))
 BASE_MODEL_ID = os.environ.get("ROUTER_BASE_MODEL", "Quat3rnion/nemochonk")
 AUTO_MODEL_ID = os.environ.get("ROUTER_AUTO_MODEL", f"{BASE_MODEL_ID}:auto")
@@ -233,7 +234,103 @@ recent_prompts: "OrderedDict[str, float]" = OrderedDict()
 # Telemetry counters
 tier_counts: Counter = Counter()
 classify_total: int = 0
+feedback_total: int = 0
 latencies_ms: deque = deque(maxlen=500)
+_seen_feedback_ids: Optional[set[str]] = None
+
+_TIER_NAME_TO_IDX = {name: i for i, name in enumerate(TIER_NAMES)}
+_SIGNAL_ALIASES = {
+    "confirm": "confirm",
+    "up": "confirm",
+    "good": "confirm",
+    "thumbs_up": "confirm",
+    "thumbsup": "confirm",
+    "escalate": "escalate",
+    "down": "escalate",
+    "thumbs_down": "escalate",
+    "thumbsdown": "escalate",
+    "underthought": "escalate",
+    "downshift": "downshift",
+    "overthought": "downshift",
+    "too_slow": "downshift",
+}
+
+
+def _parse_tier_value(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int) and 0 <= val <= 3:
+        return val
+    s = str(val).strip().lower()
+    if s in _TIER_NAME_TO_IDX:
+        return _TIER_NAME_TO_IDX[s]
+    if s.isdigit() and 0 <= int(s) <= 3:
+        return int(s)
+    return None
+
+
+def _load_seen_feedback_ids() -> set[str]:
+    global _seen_feedback_ids
+    if _seen_feedback_ids is not None:
+        return _seen_feedback_ids
+    seen: set[str] = set()
+    if FEEDBACK_PATH.is_file():
+        try:
+            for ln in FEEDBACK_PATH.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                d = json.loads(ln)
+                fid = d.get("id")
+                if fid:
+                    seen.add(str(fid))
+        except Exception:
+            pass
+    _seen_feedback_ids = seen
+    return seen
+
+
+def _find_logged_decision(key_name: str, prompt_text: str, ts: Optional[float]) -> Optional[Dict[str, Any]]:
+    """Find the closest matching entry in `decisions.jsonl` for an incoming feedback item."""
+    if not LOG_PATH.is_file():
+        return None
+    needle = prompt_text.strip()[:400]
+    if not needle:
+        return None
+    try:
+        lines = LOG_PATH.read_text(encoding="utf-8").splitlines()[-5000:]
+    except Exception:
+        return None
+
+    best: Optional[Dict[str, Any]] = None
+    best_dt = float("inf")
+    for ln in reversed(lines):
+        if not ln.strip():
+            continue
+        try:
+            rec = json.loads(ln)
+        except Exception:
+            continue
+        if key_name != "open" and rec.get("key_name") not in (None, key_name):
+            continue
+        rec_txt = str(rec.get("user_text") or "").strip()[:400]
+        if rec_txt != needle:
+            continue
+        if ts is None:
+            return rec
+        rec_ts = rec.get("ts")
+        if rec_ts is None:
+            continue
+        dt = abs(float(rec_ts) - ts)
+        if dt <= 600.0 and dt < best_dt:
+            best = rec
+            best_dt = dt
+    return best
+
+
+def _append_feedback(entry: Dict[str, Any]) -> None:
+    FEEDBACK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with FEEDBACK_PATH.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 def _bootstrap_seed_data() -> None:
@@ -364,6 +461,7 @@ async def health() -> Dict[str, Any]:
             "auto_model": AUTO_MODEL_ID,
             "head_version": head.version,
             "classify_total": classify_total,
+            "feedback_total": feedback_total,
             "routed_total": sum(tier_counts.values()),
             "tier_counts": dict(tier_counts),
             "router_latency_ms": {"p50": round(p50, 2), "p95": round(p95, 2)},
@@ -388,6 +486,7 @@ async def health() -> Dict[str, Any]:
         "tier_models": {TIER_NAMES[i]: TIER_MODELS[i] for i in range(4)},
         "head_version": head.version,
         "classify_total": classify_total,
+        "feedback_total": feedback_total,
         "routed_total": sum(tier_counts.values()),
         "tier_counts": dict(tier_counts),
         "router_latency_ms": {"p50": round(p50, 2), "p95": round(p95, 2)},
@@ -441,6 +540,158 @@ async def classify(request: Request) -> JSONResponse:
         "reason": dec.reason,
         "router_ms": dec.latency_ms,
         "head_version": head.version,
+    })
+
+
+@app.post("/v1/feedback")
+@app.post("/feedback")
+async def ingest_feedback(request: Request) -> JSONResponse:
+    """Client-agnostic feedback ingestion endpoint for continuous learning.
+
+    Accepts a single feedback object or `{"items": [...]}` (up to 500 items per call).
+    Each item accepts:
+      - `prompt` (or `user_text` / `messages`): the user prompt text
+      - `signal`: `"confirm"` | `"escalate"` | `"downshift"` (aliases: `up`, `down`, `too_slow`, ...)
+        OR explicit `tier`: `0..3` / `"none"|"minimal"|"low"|"high"`
+      - Optional: `ts` (unix seconds to match `decisions.jsonl`), `routed_tier`, `n_tools`,
+        `weight` (0.5..3.0, default 1.8), `id` (deduplication key), `note`.
+    """
+    global feedback_total
+    assert embedder is not None and head is not None and keystore is not None
+    principal = keystore.authenticate(request)
+    if principal is None:
+        return _unauthorized_response()
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"error": "Invalid JSON body"})
+
+    if isinstance(body, dict) and isinstance(body.get("items"), list):
+        items = body["items"]
+    elif isinstance(body, dict):
+        items = [body]
+    else:
+        return JSONResponse(status_code=400, content={"error": "Body must be a JSON object or {\"items\": [...]}"})
+
+    if len(items) > 500:
+        return JSONResponse(status_code=400, content={"error": "At most 500 feedback items per request"})
+
+    seen_ids = _load_seen_feedback_ids()
+    accepted = 0
+    deduplicated = 0
+    skipped = 0
+    results: List[Dict[str, Any]] = []
+
+    for item in items:
+        if not isinstance(item, dict):
+            skipped += 1
+            results.append({"status": "skipped", "error": "item is not an object"})
+            continue
+
+        fid = str(item.get("id") or "").strip() or None
+        if fid and fid in seen_ids:
+            deduplicated += 1
+            results.append({"status": "deduplicated", "id": fid})
+            continue
+
+        raw_msgs = item.get("messages")
+        if isinstance(raw_msgs, list) and raw_msgs:
+            prompt_text = get_latest_user_text(raw_msgs)
+        else:
+            prompt_text = str(item.get("prompt") or item.get("user_text") or "").strip()
+        if not prompt_text:
+            skipped += 1
+            results.append({"status": "skipped", "id": fid, "error": "missing prompt"})
+            continue
+
+        explicit_tier = _parse_tier_value(item.get("tier"))
+        raw_sig = str(item.get("signal") or item.get("rating") or "").strip().lower()
+        signal = _SIGNAL_ALIASES.get(raw_sig)
+        if explicit_tier is None and signal is None:
+            skipped += 1
+            results.append({"status": "skipped", "id": fid, "error": "provide signal (confirm|escalate|downshift) or tier (0..3)"})
+            continue
+
+        ts_val: Optional[float] = None
+        if item.get("ts") is not None:
+            try:
+                ts_val = float(item["ts"])
+            except Exception:
+                ts_val = None
+
+        matched = _find_logged_decision(principal["name"], prompt_text, ts_val)
+        n_tools = item.get("n_tools")
+        if n_tools is None and matched is not None:
+            n_tools = int(matched.get("n_tools") or 0)
+        n_tools_int = max(0, int(n_tools or 0))
+
+        routed_tier = _parse_tier_value(item.get("routed_tier"))
+        match_source = "explicit"
+        if routed_tier is None and matched is not None and matched.get("tier") is not None:
+            routed_tier = int(matched["tier"])
+            match_source = "decisions_log"
+        if routed_tier is None and explicit_tier is None:
+            fake_tools = [{"type": "function"}] * n_tools_int if n_tools_int else None
+            dec = route_prompt([{"role": "user", "content": prompt_text}], fake_tools, embedder, head, need_embedding=False)
+            routed_tier = dec.tier
+            match_source = "predicted"
+
+        if explicit_tier is not None:
+            target_tier = explicit_tier
+            eff_signal = "explicit"
+        elif signal == "confirm":
+            target_tier = int(routed_tier)
+            eff_signal = "confirm"
+        elif signal == "escalate":
+            target_tier = min(3, int(routed_tier) + 1)
+            eff_signal = "escalate"
+        else:
+            target_tier = max(0, int(routed_tier) - 1)
+            eff_signal = "downshift"
+
+        try:
+            weight = float(item.get("weight", 1.8))
+        except Exception:
+            weight = 1.8
+        weight = round(min(3.0, max(0.5, weight)), 2)
+
+        record: Dict[str, Any] = {
+            "ts": round(time.time(), 2),
+            "event_ts": ts_val,
+            "key_name": principal["name"],
+            "user_text": prompt_text[:1500],
+            "n_tools": n_tools_int,
+            "routed_tier": routed_tier,
+            "tier": target_tier,
+            "tier_name": TIER_NAMES[target_tier],
+            "signal": eff_signal,
+            "match_source": match_source,
+            "weight": weight,
+        }
+        if fid:
+            record["id"] = fid
+        if item.get("note"):
+            record["note"] = str(item["note"])[:200]
+
+        _append_feedback(record)
+        if fid:
+            seen_ids.add(fid)
+        accepted += 1
+        feedback_total += 1
+        results.append({
+            "status": "accepted",
+            "id": fid,
+            "routed_tier": routed_tier,
+            "target_tier": target_tier,
+            "target_tier_name": TIER_NAMES[target_tier],
+            "match_source": match_source,
+        })
+
+    return JSONResponse({
+        "accepted": accepted,
+        "deduplicated": deduplicated,
+        "skipped": skipped,
+        "results": results,
     })
 
 

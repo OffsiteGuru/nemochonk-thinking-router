@@ -266,6 +266,31 @@ def main() -> None:
             train_recs.extend(live_recs)
             print(f"Extracted {len(live_recs)} implicit real-world feedback samples from {args.log_path}")
 
+    fb_path = args.data_dir / "feedback.jsonl"
+    if fb_path.is_file():
+        fb_recs: List[Dict[str, Any]] = []
+        for ln in fb_path.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                r = json.loads(ln)
+            except Exception:
+                continue
+            if "messages" not in r and r.get("user_text"):
+                r["messages"] = [{"role": "user", "content": str(r["user_text"])}]
+            if "messages" not in r or r.get("tier") is None:
+                continue
+            if _text_hash(get_latest_user_text(r["messages"]).strip()) in eval_hashes:
+                continue
+            if "tools" not in r and int(r.get("n_tools") or 0) > 0:
+                r["tools"] = [{"type": "function"}] * int(r["n_tools"])
+            w = float(r.get("weight", 1.8))
+            r["weight"] = min(3.0, max(0.5, w))
+            fb_recs.append(r)
+        if fb_recs:
+            train_recs.extend(fb_recs)
+            print(f"Loaded {len(fb_recs)} explicit API feedback samples from {fb_path}")
+
     ov_path = args.data_dir / "overrides.jsonl"
     if ov_path.is_file():
         ov_recs = [json.loads(l) for l in ov_path.read_text().splitlines() if l.strip()]

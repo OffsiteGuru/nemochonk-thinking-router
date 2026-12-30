@@ -114,6 +114,7 @@ Evaluated on the 100-prompt strictly disjoint held-out suite (`data/labeled_eval
 | `ROUTER_CPU_THREADS` | `4` | ONNX Runtime `intra_op_num_threads` |
 | `ROUTER_HEAD_PATH` | `/app/data/router_head.json` | Path to hot-reloadable router head weights |
 | `ROUTER_KEYS_PATH` | `/app/data/keys.json` | Optional per-API-key model/LoRA ACL file (auth disabled when absent) |
+| `ROUTER_FEEDBACK_PATH` | `/app/data/feedback.jsonl` | Persisted client feedback samples from `POST /v1/feedback` |
 | `ROUTER_LOG_PATH` | `/app/logs/decisions.jsonl` | Structured routing telemetry log |
 
 On first boot, if `/app/data/router_head.json` does not exist (e.g., fresh mounted volume), the container automatically seeds `/app/data/` from the baked-in `/app/seed_data/` files.
@@ -137,8 +138,15 @@ Halogen itself only supports a single global API key. To gate specific models or
 The `35 KB` linear head can refit on CPU in **~1 second** and hot-reload with **zero downtime**:
 
 1. **Implicit live feedback:** Proxy traffic logs to `/app/logs/decisions.jsonl` (including Regenerate retries, thinking truncation, immediate user corrections, and over-thinking waste).
-2. **Manual overrides:** Append `{"messages": [{"role": "user", "content": "..."}], "tier": 0}` lines to `/app/data/overrides.jsonl` (`3x` training weight).
-3. **Optional nightly shadow audit & refit:** Run `run_nightly.sh` from cron (e.g. `30 2 * * *`). It checks Halogen `/health` before every sample so it never competes with live traffic, excludes held-out eval prompts automatically, runs `refit_router.py`, and promotes the new `router_head.json` only if it passes the held-out safety gate.
+2. **Explicit feedback API (`POST /v1/feedback`):** Any chat UI or client harness can submit thumbs-up / thumbs-down signals (single object or `{"items": [...]}` batch, with optional `id` for idempotent retries):
+   ```bash
+   curl -s http://127.0.0.1:11436/v1/feedback \
+     -H 'Content-Type: application/json' \
+     -d '{"prompt": "Explain TCP slow start", "signal": "confirm", "ts": 1798592585, "id": "msg-123"}'
+   ```
+   Supported `signal` values: `"confirm"` (tier was sufficient), `"escalate"` (`+1` tier), `"downshift"` (`-1` tier), or an explicit `"tier"` (`0..3` / name). The router matches recent entries in `decisions.jsonl` by prompt and timestamp and stores records in `/app/data/feedback.jsonl` for `refit_router.py`.
+3. **Manual overrides:** Append `{"messages": [{"role": "user", "content": "..."}], "tier": 0}` lines to `/app/data/overrides.jsonl` (`3x` training weight).
+4. **Optional nightly shadow audit & refit:** Run `run_nightly.sh` from cron (e.g. `30 2 * * *`). It checks Halogen `/health` before every sample so it never competes with live traffic, excludes held-out eval prompts automatically, runs `refit_router.py`, and promotes the new `router_head.json` only if it passes the held-out safety gate.
 
 ```bash
 # Manual 1-second CPU refit + atomic hot-reload
