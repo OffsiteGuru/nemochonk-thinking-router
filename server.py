@@ -20,7 +20,9 @@ Works in two modes (same container, zero GPU VRAM, zero NPU):
 """
 from __future__ import annotations
 
+import fnmatch
 import hashlib
+import hmac
 import json
 import os
 import shutil
@@ -46,6 +48,7 @@ UPSTREAM = "" if _raw_upstream.lower() in ("", "none", "disabled") else _raw_ups
 MODEL_DIR = Path(os.environ.get("ROUTER_MODEL_DIR", "/app/model"))
 SEED_DATA_DIR = Path(os.environ.get("ROUTER_SEED_DATA_DIR", "/app/seed_data"))
 HEAD_PATH = Path(os.environ.get("ROUTER_HEAD_PATH", "/app/data/router_head.json"))
+KEYS_PATH = Path(os.environ.get("ROUTER_KEYS_PATH", "/app/data/keys.json"))
 LOG_PATH = Path(os.environ.get("ROUTER_LOG_PATH", "/app/logs/decisions.jsonl"))
 BASE_MODEL_ID = os.environ.get("ROUTER_BASE_MODEL", "Quat3rnion/nemochonk")
 AUTO_MODEL_ID = os.environ.get("ROUTER_AUTO_MODEL", f"{BASE_MODEL_ID}:auto")
@@ -138,10 +141,89 @@ TURN2_THINK_BUDGET: Dict[int, Optional[int]] = {
     3: None,  # unthrottled deep thinking
 }
 
+class KeyStore:
+    """Optional hot-reloadable per-API-key model/LoRA allowlist store (`keys.json`).
+
+    When `keys.json` does not exist, auth is disabled (open mode for zero-config installs).
+    When `keys.json` exists:
+      - `keys`: list of `{"name": str, "key": str, "models": [str, ...], "admin": bool (opt)}`
+      - `default_models`: optional list of models allowed without a valid key (`[]` = strict 401).
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._mtime: float = -1.0
+        self.enabled: bool = False
+        self.default_models: List[str] = []
+        self.entries: List[Dict[str, Any]] = []
+        self.reload(force=True)
+
+    def reload(self, force: bool = False) -> None:
+        if not self.path.is_file():
+            if self.enabled or force:
+                self.enabled = False
+                self.default_models = []
+                self.entries = []
+                self._mtime = -1.0
+            return
+        try:
+            st = self.path.stat()
+            if not force and st.st_mtime == self._mtime:
+                return
+            doc = json.loads(self.path.read_text(encoding="utf-8"))
+            self.default_models = [str(m) for m in (doc.get("default_models") or [])]
+            parsed: List[Dict[str, Any]] = []
+            for item in doc.get("keys") or []:
+                k = str(item.get("key") or "")
+                if not k:
+                    continue
+                models = [str(m) for m in (item.get("models") or [])]
+                parsed.append({
+                    "name": str(item.get("name") or "unnamed"),
+                    "key": k,
+                    "models": models,
+                    "admin": bool(item.get("admin", "*" in models)),
+                })
+            self.entries = parsed
+            self.enabled = True
+            self._mtime = st.st_mtime
+        except Exception as e:
+            print(f"thinking-router WARNING: failed to reload {self.path}: {e}", flush=True)
+
+    @staticmethod
+    def extract_token(request: Request) -> str:
+        auth = request.headers.get("authorization") or ""
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        xkey = request.headers.get("x-api-key") or ""
+        return xkey.strip()
+
+    def authenticate(self, request: Request) -> Optional[Dict[str, Any]]:
+        self.reload(force=False)
+        if not self.enabled:
+            return {"name": "open", "models": ["*"], "admin": True}
+        token = self.extract_token(request)
+        if token:
+            for entry in self.entries:
+                if hmac.compare_digest(token, entry["key"]):
+                    return entry
+        if self.default_models:
+            return {"name": "default", "models": self.default_models, "admin": False}
+        return None
+
+    @staticmethod
+    def allows_model(principal: Dict[str, Any], model_id: str) -> bool:
+        for pat in principal.get("models") or []:
+            if pat == "*" or pat == model_id or fnmatch.fnmatchcase(model_id, pat):
+                return True
+        return False
+
+
 app = FastAPI(title="NemoChonk Dynamic Thinking Router")
 
 embedder: Optional[OnnxEmbedder] = None
 head: Optional[RouterHead] = None
+keystore: Optional[KeyStore] = None
 client: Optional[httpx.AsyncClient] = None
 
 # Conversation prefix -> pinned (model, effort) LRU for KV cache preservation
@@ -217,19 +299,41 @@ def _no_upstream_response() -> JSONResponse:
     )
 
 
+def _unauthorized_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=401,
+        headers={"WWW-Authenticate": "Bearer"},
+        content={
+            "error": {
+                "message": "Invalid or missing API key. Provide a valid Bearer token in the Authorization header.",
+                "type": "authentication_error",
+            }
+        },
+    )
+
+
+def _forbidden_response(msg: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=403,
+        content={"error": {"message": msg, "type": "permission_error"}},
+    )
+
+
 @app.on_event("startup")
 async def _startup() -> None:
-    global embedder, head, client
+    global embedder, head, keystore, client
     _bootstrap_seed_data()
     embedder = OnnxEmbedder(MODEL_DIR, intra_threads=INTRA_THREADS)
     head = RouterHead(HEAD_PATH)
+    keystore = KeyStore(KEYS_PATH)
     if UPSTREAM:
         client = httpx.AsyncClient(base_url=UPSTREAM, timeout=httpx.Timeout(600.0, connect=10.0))
         await _refresh_upstream_adapters(force=True)
     embedder.embed_one("warmup")
     mode = f"proxy({UPSTREAM})" if UPSTREAM else "classifier-only"
+    auth_mode = f"enabled({len(keystore.entries)} keys, default={len(keystore.default_models)})" if keystore.enabled else "disabled"
     print(
-        f"thinking-router UP: mode={mode}, model={AUTO_MODEL_ID}, head={head.version}, "
+        f"thinking-router UP: mode={mode}, auth={auth_mode}, model={AUTO_MODEL_ID}, head={head.version}, "
         f"tiers={TIER_MODELS}, threads={INTRA_THREADS}",
         flush=True,
     )
@@ -243,8 +347,9 @@ async def _shutdown() -> None:
 
 @app.get("/health")
 async def health() -> Dict[str, Any]:
-    assert head is not None
+    assert head is not None and keystore is not None
     head.reload(force=False)
+    keystore.reload(force=False)
     lats = sorted(latencies_ms)
     p50 = lats[len(lats) // 2] if lats else 0.0
     p95 = lats[int(len(lats) * 0.95)] if lats else 0.0
@@ -252,6 +357,8 @@ async def health() -> Dict[str, Any]:
         return {
             "status": "ok",
             "mode": "classifier-only",
+            "auth_enabled": keystore.enabled,
+            "keys_loaded": len(keystore.entries),
             "upstream": None,
             "upstream_ok": None,
             "auto_model": AUTO_MODEL_ID,
@@ -273,6 +380,8 @@ async def health() -> Dict[str, Any]:
     return {
         "status": "ok" if up_ok else "degraded",
         "mode": "proxy+classifier",
+        "auth_enabled": keystore.enabled,
+        "keys_loaded": len(keystore.entries),
         "upstream": UPSTREAM,
         "upstream_ok": up_ok,
         "auto_model": AUTO_MODEL_ID,
@@ -295,7 +404,10 @@ async def classify(request: Request) -> JSONResponse:
       - `{"text": "...", "tools": [...]}`
     """
     global classify_total
-    assert embedder is not None and head is not None
+    assert embedder is not None and head is not None and keystore is not None
+    principal = keystore.authenticate(request)
+    if principal is None:
+        return _unauthorized_response()
     try:
         body = await request.json()
     except Exception:
@@ -333,7 +445,11 @@ async def classify(request: Request) -> JSONResponse:
 
 
 @app.get("/v1/models")
-async def list_models() -> Response:
+async def list_models(request: Request) -> Response:
+    assert keystore is not None
+    principal = keystore.authenticate(request)
+    if principal is None:
+        return _unauthorized_response()
     if client is None:
         return _no_upstream_response()
     r = await client.get("/v1/models")
@@ -341,17 +457,27 @@ async def list_models() -> Response:
         return Response(content=r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))
     data = r.json()
     items = data.get("data")
-    if isinstance(items, list) and not any(m.get("id") == AUTO_MODEL_ID for m in items):
-        base = next((m for m in items if m.get("id") == BASE_MODEL_ID), None)
-        entry = dict(base) if isinstance(base, dict) else {"object": "model"}
-        entry.update({
-            "id": AUTO_MODEL_ID,
-            "display_name": AUTO_MODEL_ID,
-            "created": int(time.time()),
-            "owned_by": "thinking-router",
-            "default_reasoning_level": "auto",
-        })
-        items.append(entry)
+    if isinstance(items, list):
+        if not any(m.get("id") == AUTO_MODEL_ID for m in items):
+            base = next((m for m in items if m.get("id") == BASE_MODEL_ID), None)
+            entry = dict(base) if isinstance(base, dict) else {"object": "model"}
+            entry.update({
+                "id": AUTO_MODEL_ID,
+                "display_name": AUTO_MODEL_ID,
+                "created": int(time.time()),
+                "owned_by": "thinking-router",
+                "default_reasoning_level": "auto",
+            })
+            items.append(entry)
+        if keystore.enabled:
+            filtered = [m for m in items if KeyStore.allows_model(principal, str(m.get("id") or ""))]
+            data["data"] = filtered
+            if filtered:
+                data["first_id"] = filtered[0].get("id")
+                data["last_id"] = filtered[-1].get("id")
+            else:
+                data["first_id"] = None
+                data["last_id"] = None
     return JSONResponse(data)
 
 
@@ -365,6 +491,10 @@ def _rewrite_model_in_sse(chunk: bytes, target_model: str, echo_model: str) -> b
 
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request) -> Response:
+    assert keystore is not None
+    principal = keystore.authenticate(request)
+    if principal is None:
+        return _unauthorized_response()
     if client is None:
         return _no_upstream_response()
     assert embedder is not None and head is not None
@@ -372,6 +502,8 @@ async def chat_completions(request: Request) -> Response:
     body = json.loads(raw)
 
     req_model = str(body.get("model") or "")
+    if keystore.enabled and not KeyStore.allows_model(principal, req_model):
+        return _forbidden_response(f"API key `{principal['name']}` is not authorized to access model `{req_model}`.")
     req_effort = body.get("reasoning_effort")
     wants_auto = (req_model == AUTO_MODEL_ID) or (str(req_effort or "").lower() == "auto")
 
@@ -458,6 +590,7 @@ async def chat_completions(request: Request) -> Response:
     )
     log_meta = {
         "ts": round(time.time(), 2),
+        "key_name": principal["name"],
         "conv_id": conv_id,
         "turn": sum(1 for m in messages if m.get("role") == "user"),
         "user_text": user_text[:1500],
@@ -478,7 +611,7 @@ async def chat_completions(request: Request) -> Response:
 
 async def _proxy_passthrough(request: Request, raw: bytes, body: dict) -> Response:
     assert client is not None
-    headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length")}
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length", "authorization", "x-api-key")}
     if body.get("stream"):
         req = client.build_request("POST", "/v1/chat/completions", content=raw, headers=headers)
         r = await client.send(req, stream=True)
@@ -503,7 +636,7 @@ async def _proxy_routed(
     assert client is not None
     up_model = str(body.get("model") or "")
     payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
-    headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length")}
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length", "authorization", "x-api-key")}
     headers["content-type"] = "application/json"
 
     if body.get("stream"):
@@ -562,12 +695,32 @@ async def _proxy_routed(
     return Response(content=content, status_code=r.status_code, headers=out_headers, media_type="application/json")
 
 
+_ADMIN_PREFIXES = ("metrics", "slots", "cache")
+
+
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
 async def catch_all(path: str, request: Request) -> Response:
     """Transparently proxy any other Halogen endpoint (/v1/completions, /v1/responses, /metrics, /slots, ...)."""
+    assert keystore is not None
+    principal = keystore.authenticate(request)
+    if principal is None:
+        return _unauthorized_response()
     if client is None:
         return _no_upstream_response()
+    norm = path.lstrip("/")
+    if keystore.enabled and any(norm == p or norm.startswith(p + "/") for p in _ADMIN_PREFIXES):
+        if not principal.get("admin"):
+            return _forbidden_response(f"API key `{principal['name']}` is not authorized to access `/{norm}`.")
     raw = await request.body()
-    headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length")}
+    if keystore.enabled and raw and request.method in ("POST", "PUT"):
+        try:
+            body = json.loads(raw)
+            if isinstance(body, dict) and body.get("model"):
+                req_model = str(body["model"])
+                if not KeyStore.allows_model(principal, req_model):
+                    return _forbidden_response(f"API key `{principal['name']}` is not authorized to access model `{req_model}`.")
+        except Exception:
+            pass
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length", "authorization", "x-api-key")}
     r = await client.request(request.method, f"/{path}", params=request.query_params, content=raw, headers=headers)
     return Response(content=r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))

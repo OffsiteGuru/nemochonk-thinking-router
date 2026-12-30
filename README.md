@@ -113,9 +113,22 @@ Evaluated on the 100-prompt strictly disjoint held-out suite (`data/labeled_eval
 | `ROUTER_TIER3_MODEL` | `auto` | Tier 3 (`high`) model (defaults to `${ROUTER_BASE_MODEL}`) |
 | `ROUTER_CPU_THREADS` | `4` | ONNX Runtime `intra_op_num_threads` |
 | `ROUTER_HEAD_PATH` | `/app/data/router_head.json` | Path to hot-reloadable router head weights |
+| `ROUTER_KEYS_PATH` | `/app/data/keys.json` | Optional per-API-key model/LoRA ACL file (auth disabled when absent) |
 | `ROUTER_LOG_PATH` | `/app/logs/decisions.jsonl` | Structured routing telemetry log |
 
 On first boot, if `/app/data/router_head.json` does not exist (e.g., fresh mounted volume), the container automatically seeds `/app/data/` from the baked-in `/app/seed_data/` files.
+
+---
+
+## Optional Per-Key Model & LoRA ACLs
+
+Halogen itself only supports a single global API key. To gate specific models or LoRA adapters (such as `:ablit`) per client, create `/app/data/keys.json` (see [`keys.example.json`](keys.example.json)):
+
+- Auth is **disabled** when `keys.json` does not exist.
+- When `keys.json` is present, clients authenticate via `Authorization: Bearer <key>` or `X-API-Key: <key>` (constant-time match).
+- Set `"default_models": []` for strict mode (`401` on missing/invalid keys), or list models allowed for keyless clients.
+- `/v1/models` automatically filters to each key's allowlist, `/v1/chat/completions` returns `403` for disallowed models/LoRAs, and admin endpoints (`/metrics`, `/slots`, `/cache`) require `"admin": true` (or `"*"`).
+- `keys.json` hot-reloads automatically on file modification with zero restarts.
 
 ---
 

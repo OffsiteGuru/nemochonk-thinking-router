@@ -1,0 +1,21 @@
+{
+  "default_models": [],
+  "keys": [
+    {
+      "name": "admin",
+      "key": "REPLACE_WITH_ADMIN_KEY",
+      "models": ["*"],
+      "admin": true
+    },
+    {
+      "name": "staff",
+      "key": "REPLACE_WITH_STAFF_KEY",
+      "models": [
+        "Quat3rnion/nemochonk:auto",
+        "Quat3rnion/nemochonk",
+        "Quat3rnion/nemochonk:none",
+        "Quat3rnion/nemochonk:minimal"
+      ]
+    }
+  ]
+}

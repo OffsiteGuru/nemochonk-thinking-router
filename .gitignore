@@ -6,5 +6,6 @@ model/
 data/embed_cache.npz
 data/audit_labels.jsonl
 data/overrides.jsonl
+data/keys.json
 data/eval_*.json
 data/*.tmp.json
