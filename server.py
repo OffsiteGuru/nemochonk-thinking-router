@@ -775,11 +775,15 @@ async def chat_completions(request: Request) -> Response:
 
     await _refresh_upstream_adapters(force=False)
 
-    # If client explicitly sent a concrete reasoning_effort alongside :auto, honor it directly
-    if req_effort is not None and str(req_effort).lower() != "auto":
-        eff = str(req_effort).lower()
-        body["model"] = EFFORT_TO_MODEL.get(eff, BASE_MODEL_ID)
-        return await _proxy_routed(request, body, echo_model=req_model, route_hdr=f"tier={eff};source=explicit;ms=0.0", log_meta=None)
+    # If client explicitly sent a concrete NemoChonk reasoning_effort alongside :auto, honor it directly.
+    # Treat "", "auto", and "medium" as auto-routed: NemoChonk has no "medium" level
+    # (Halogen falls through to unthrottled "high"), and OpenAI-compat clients like Hermes
+    # inject "medium" whenever a user leaves reasoning_effort unset.
+    eff_norm = str(req_effort or "").strip().lower()
+    if eff_norm and eff_norm not in ("auto", "medium"):
+        body["model"] = EFFORT_TO_MODEL.get(eff_norm, BASE_MODEL_ID)
+        body["reasoning_effort"] = eff_norm
+        return await _proxy_routed(request, body, echo_model=req_model, route_hdr=f"tier={eff_norm};source=explicit;ms=0.0", log_meta=None)
 
     messages = body.get("messages") or []
     tools = body.get("tools")
